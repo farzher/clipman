@@ -1,5 +1,8 @@
 #if true { // encryption
-  sqlite3       :: #library "win/sqlite3_x64"; // https://github.com/rindeal/SQLite3-Encryption
+  sqlite3       :: #library,no_dll "win/sqlcipher_static"; // SQLCipher static lib, built by src/modules/sqlcipher/build_sqlcipher_static.bat
+  bcrypt        :: #library,system "bcrypt"; // SQLCipher static provider uses Windows CNG
+  BCryptGenRandom :: (hAlgorithm: *void, pbBuffer: *void, cbBuffer: u32, dwFlags: u32) -> s32 #foreign bcrypt;
+  force_link_system_libs :: () { BCryptGenRandom(null, null, 0, 0); }
   sqlite3_key   :: (db: *sqlite3db, pkey: *void, nkey: s32) -> s32 #foreign sqlite3;
   sqlite3_rekey :: (db: *sqlite3db, pkey: *void, nkey: s32) -> s32 #foreign sqlite3;
 } else {
