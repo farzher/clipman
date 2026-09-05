@@ -16,6 +16,8 @@ using #import "Clipboard";
 
         hData := GetClipboardData(CF_HDROP);
         nfiles := DragQueryFileA(hData, 0xFFFFFFFF, null, 0);
+        if !nfiles return files; // Avoid unsigned underflow in 0..nfiles-1.
+
         for i: 0..nfiles-1 {
             length := DragQueryFileA(hData, i, null, 0);
             path := talloc_string(xx length + 1);
