@@ -166,9 +166,9 @@ set_int :: (res: *sqlite3_stmt, i: int, v: int)      { sqlite3_bind_int64(res, x
 get_int :: (res: *sqlite3_stmt, coli: int) -> int    { return sqlite3_column_int64(res, xx coli); }
 get_txt :: (res: *sqlite3_stmt, coli: int) -> string { return copy_string(to_string(sqlite3_column_text(res, xx coli))); }
 get_str :: (res: *sqlite3_stmt, coli: int) -> string {
-  str := alloc_string(sqlite3_column_bytes(res, xx coli));
-  memcpy(str.data, sqlite3_column_blob(res, xx coli), str.count);
-  return str;
+  // Keep the exact blob length, with a trailing NUL for sqlite3_strlike.
+  bytes := to_string(cast(*u8) sqlite3_column_blob(res, xx coli), sqlite3_column_bytes(res, xx coli));
+  return to_string(to_c_string(bytes), bytes.count);
 }
 free :: (res: *sqlite3_stmt) { sqlite3_finalize(res); }
 

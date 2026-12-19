@@ -10,6 +10,7 @@ sqlite3_open              :: (filename: *u8, **sqlite3db) -> s32 #foreign sqlite
 sqlite3_close             :: (db: *sqlite3db) -> s32 #foreign sqlite3;
 
 sqlite3_prepare_v2        :: (db: *sqlite3db, sql: *u8, maxbytesofsql: s32, **sqlite3_stmt, pzTail: **u8) -> s32 #foreign sqlite3;
+sqlite3_strlike           :: (pattern: *u8, text: *u8, escape: u32) -> s32 #foreign sqlite3;
 sqlite3_step              :: (stmt: *sqlite3_stmt) -> s32 #foreign sqlite3;
 sqlite3_column_text       :: (stmt: *sqlite3_stmt, s32) -> *u8 #foreign sqlite3;
 sqlite3_column_blob       :: (stmt: *sqlite3_stmt, s32) -> *void #foreign sqlite3;

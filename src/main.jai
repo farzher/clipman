@@ -166,6 +166,7 @@ init_db :: (key: string = "") {
   db.query("CREATE INDEX IF NOT EXISTS index_last_seen_at ON copy (last_seen_at)");
   db.query("CREATE INDEX IF NOT EXISTS index_first_seen_at ON copy (first_seen_at)");
   db.query("CREATE INDEX IF NOT EXISTS index_type ON copy (type)");
+  db.query("CREATE INDEX IF NOT EXISTS index_type_last_seen_at ON copy (type, last_seen_at DESC)");
   db.query("CREATE INDEX IF NOT EXISTS index_preview_hash ON copy (preview_hash)");
   db.query("CREATE INDEX IF NOT EXISTS index_bytecount ON copy (bytecount)");
 
@@ -185,16 +186,15 @@ init_db :: (key: string = "") {
 
 ignore_next_blur := false;
 update :: () {
+  update_window_events();
+  if !events_this_frame.count return;
+  render_dirty_info.new_event = true;
 
   previous_select_index := selected_index;
   previous_scroll_offset := scroll_offset;
-  previous_search_string := search_input.text;
+  previous_search_string := copy_temporary_string(search_input.text); // GetRect edits its buffer in place
 
   prevent_update := false;
-
-  update_window_events();
-
-  if events_this_frame.count render_dirty_info.new_event = true;
 
   for * event : events_this_frame {
     if event.type == .QUIT || event.key_code == .F5 then exit(0); // exit when you close the window or hit F5
@@ -350,6 +350,7 @@ update :: () {
                   db.query(#string SQL
                     DELETE FROM copy WHERE (type=? or type=?) AND bytecount > ?
                   SQL, cast(int)COPY_TYPE.TEXT, cast(int)COPY_TYPE.FILE, config.large_text_clips);
+                  if visible update_records();
                 }
                 db.query("VACUUM"); // this is slow
 
@@ -391,7 +392,7 @@ update :: () {
   }
 
   if visible && (previous_scroll_offset != scroll_offset || previous_search_string != search_input.text)
-    update_records();
+    update_records(keep_history = true);
 }
 
 
@@ -587,63 +588,145 @@ render :: () {
   Simp.clear_render_target(COLORS.DARK.x, COLORS.DARK.y, COLORS.DARK.z, 0);
 }
 
-clear_records :: () {
-  for records free(it.preview);
+// First-page snapshots share one preview per clip until the window hides or the DB changes.
+Search_Page :: struct { text: string; matches: []DbRecord; }
+search_pages: [..]Search_Page;
+Hash_Table :: #import "Hash_Table";
+search_previews: Hash_Table.Table(int, string);
+using_search_cache := false;
+
+clear_records :: (keep_history := false) {
+  if !using_search_cache for records free(it.preview);
   records.count = 0;
+  using_search_cache = false;
+
+  if keep_history || (!search_pages.count && !search_previews.count) return;
+  for search_pages {
+    free(it.text);
+    array_free(it.matches);
+  }
+  array_reset(*search_pages);
+  for_expansion :: Hash_Table.for_expansion;
+  for search_previews free(it);
+  Hash_Table.table_reset(*search_previews);
 }
 
-update_records :: () {
-  clear_records();
+record_select :: "select id, preview, first_seen_at, type, bytecount, last_seen_at from copy";
+search_order :: "ORDER BY last_seen_at DESC, id ASC";
 
-  if search_input.text.count || (scroll_offset == 0 && order_by != "bytecount")
+append_records :: (rows: *sqlite.sqlite3_stmt) -> bool {
+  if !rows return false;
+  defer db.free(rows);
+  status := sqlite.sqlite3_step(rows);
+  while status == sqlite.SQLITE_ROW {
+    records.count += 1;
+    record := *records[records.count-1];
+    record.id            = db.get_int(rows, 0);
+    if using_search_cache {
+      found, preview := Hash_Table.table_find(*search_previews, record.id);
+      if !found {
+        preview = db.get_str(rows, 1);
+        Hash_Table.table_add(*search_previews, record.id, preview);
+      }
+      record.preview = preview;
+    } else record.preview = db.get_str(rows, 1);
+    record.first_seen_at = db.get_int(rows, 2);
+    record.type          = xx db.get_int(rows, 3);
+    record.bytecount     = db.get_int(rows, 4);
+    record.last_seen_at  = db.get_int(rows, 5);
+    status = sqlite.sqlite3_step(rows);
+  }
+  return status == sqlite.SQLITE_DONE;
+}
+
+filter_records :: (pattern: *u8) {
+  kept := 0;
+  for record: records {
+    if sqlite.sqlite3_strlike(pattern, record.preview.data, 0) == 0 {
+      records[kept] = record;
+      kept += 1;
+    }
+  }
+  records.count = kept;
+}
+
+search_records :: (text: string, prefix: string) -> bool {
+  words := String.split(text, " ",, temp);
+  cursor := "";
+  if prefix.count {
+    // Appending can only narrow the results. Resume after the old page,
+    // breaking timestamp ties by ID, even if its last row is filtered out.
+    if records.count == max_records {
+      last := records[records.count-1];
+      cursor = interp(" AND last_seen_at <= ${last.last_seen_at} AND (last_seen_at < ${last.last_seen_at} OR id > ${last.id})");
+    }
+
+    start := 0;
+    for word: words {
+      if word.count && start + word.count > prefix.count
+        filter_records(temp_c_string(interp("%${word}%")));
+      start += word.count + 1;
+    }
+    if !cursor.count || records.count == max_records return true;
+  }
+
+  conditions: [..]string;
+  conditions.allocator = temp;
+  for words if it.count array_add(*conditions, " AND preview LIKE ?");
+  where := String.join(..conditions, "",, temp);
+  sql := interp("${record_select} where type=?${cursor}${where} ${search_order} LIMIT ? OFFSET ?");
+  rows := db.select(temp_c_string(sql), cast(int)COPY_TYPE.TEXT);
+  if !rows return false;
+  index := 2;
+  for word: words if word.count {
+    db.set_str(rows, index, interp("%${word}%"));
+    index += 1;
+  }
+  db.set_int(rows, index, max_records - records.count);
+  db.set_int(rows, index+1, scroll_offset);
+  return append_records(rows);
+}
+
+update_records :: (keep_history := false) {
+  defer ensure_selection_in_range();
+  text := search_input.text;
+  if text.count || (scroll_offset == 0 && order_by != "bytecount")
     order_by = "last_seen_at";
 
-  the_select_from :: "select id, preview, first_seen_at, type, bytecount from copy";
-  rows: type_of(db.select(""));
-
-  if String.starts_with(search_input.text, "id:") {
-    id_str := String.slice(search_input.text, "id:".count, search_input.text.count - "id:".count);
+  clear_records(keep_history);
+  if !text.count {
+    sql := interp("${record_select} ORDER BY ${order_by} DESC LIMIT ? OFFSET ?");
+    append_records(db.select(temp_c_string(sql), max_records, scroll_offset));
+    return;
+  }
+  if String.starts_with(text, "id:") {
+    id_str := String.slice(text, 3, text.count - 3);
     id := String.parse_int(*id_str);
-    if id {
-      rows = db.select(to_c_string(interp("${the_select_from} where id=? limit 1"),, temp), id);
-    }
-
-  } else if search_input.text.count {
-    words := String.split(search_input.text, " ");
-    if words.count > 1 {
-      where_arr: [..]string;
-      where_arr.allocator = temp;
-
-      for word: words {
-        array_add(*where_arr, interp("preview like '%${word}%'"));
-      }
-
-      where_string := String.join(..where_arr, " AND ",, temp);
-
-      rows = db.select(to_c_string(interp("${the_select_from} where type=? and ${where_string} ORDER BY %{order_by} DESC LIMIT ? OFFSET ?"),, temp), cast(int)COPY_TYPE.TEXT, max_records, scroll_offset);
-    } else {
-      rows = db.select(to_c_string(interp("${the_select_from} where type=? and preview like '%'||?||'%' ORDER BY %{order_by} DESC LIMIT ? OFFSET ?"),, temp), cast(int)COPY_TYPE.TEXT, search_input.text, max_records, scroll_offset);
-    }
-
-  } else {
-    rows = db.select(to_c_string(interp("${the_select_from} ORDER BY %{order_by} DESC LIMIT ? OFFSET ?"),, temp), max_records, scroll_offset);
+    if id append_records(db.select(temp_c_string(interp("${record_select} where id=?")), id));
+    return;
   }
 
-  for row: rows {
-    if records.count >= max_records then break;
+  if scroll_offset {
+    search_records(text, "");
+    return;
+  }
 
-    record: DbRecord;
-    record.id            = db.get_int(row, 0);
-    record.preview       = db.get_str(row, 1);
-    record.first_seen_at = db.get_int(row, 2);
-    record.type          = xx db.get_int(row, 3);
-    record.bytecount     = db.get_int(row, 4);
-
+  // Keystrokes can arrive in batches. Reuse the longest known prefix, not just the last edit.
+  using_search_cache = true;
+  prefix: Search_Page;
+  for page: search_pages {
+    if page.text.count > prefix.text.count && String.starts_with(text, page.text) {
+      prefix = page;
+      if page.text.count == text.count break;
+    }
+  }
+  for prefix.matches {
     records.count += 1;
-    records[it_index] = record;
+    records[it_index] = it;
   }
-
-  ensure_selection_in_range();
+  if prefix.text.count == text.count return;
+  if search_records(text, prefix.text)
+    array_add(*search_pages, Search_Page.{copy_string(text), array_copy(records)});
 }
 
 do_click :: () {
@@ -709,6 +792,9 @@ do_rightclick :: (prevent_update: *bool) {
 }
 
 do_delete :: () {
+  first, last := selected_range();
+  if first < 0 || last >= records.count return;
+
   ignore_next_blur = true;
 
   message := ifx multiselecting() interp("Are you sure you want to delete these #{selected_count()} clips?") else "Are you sure you want to delete this clip?";
@@ -889,6 +975,7 @@ import_from_ditto_db :: (ditto_filepath: string) {
 
   MAXIMUM_CLIP_LENGTH :: 10_000;
 
+  defer if visible update_records();
   mylog("starting ditto import");
 
   ditto :: #import,file "modules/mysqlite3.jai"(id="ditto");
@@ -951,7 +1038,7 @@ config_load :: () {
 
 COPY_TYPE      :: enum u8 {TEXT :: 0; FILE :: 1; BITMAP :: 2; WEBP :: 3;}
 
-DbRecord       :: struct {id: int; preview: string; first_seen_at: int; type: COPY_TYPE; bytecount: int; }
+DbRecord       :: struct {id: int; preview: string; first_seen_at: int; last_seen_at: int; type: COPY_TYPE; bytecount: int; }
 
 MAX_LINE_LEN   :: 200; // only for rendering performance
 MAX_LINE_COUNT :: 60;  // only for rendering performance
@@ -965,6 +1052,7 @@ MAX_LINE_COUNT :: 60;  // only for rendering performance
 #import,file "modules/mywindows.jai";
 #import,file "modules/myclipboard.jai";
 
+sqlite :: #import,dir "modules/sqlcipher";
 db :: #import,file "modules/mysqlite3.jai";
 for_expansion :: db.for_expansion; // this is gross
 
