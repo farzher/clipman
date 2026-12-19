@@ -3,10 +3,10 @@ Clipboard manager for Windows. Alternative to [Ditto](https://github.com/sabrogd
 
 Nowhere near as advanced as Ditto, but this does support db encryption https://github.com/sabrogden/Ditto/issues/171#issuecomment-934690415
 
-# Download
+## Download
 
-- [clipman.exe - Auto-Updating (Recommended)](https://github.com/farzher/clipman/releases/latest/download/clipman.exe)
-- [clipman.exe - Latest](https://github.com/farzher/clipman/releases/latest/download/clipman.zip)
+- [clipman.exe](https://github.com/farzher/clipman/releases/latest/download/clipman.exe) - Automatic Updates ⭐ 
+- [clipman.zip](https://github.com/farzher/clipman/releases/latest/download/clipman.zip) - Portable
 
 # Screenshot
 ![](https://i.imgur.com/gLrmKk0.png)
