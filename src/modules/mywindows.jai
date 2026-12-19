@@ -24,7 +24,9 @@ InsertMenuW :: (hmenu: HMENU, uposition: u32, uflags: u32, uidnewitem: u64, lpne
 
 
 GetMessageW :: (lpMsg: *MSG, hwnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL #foreign user32;
-WaitMessage :: () -> BOOL #foreign user32;
+MsgWaitForMultipleObjectsEx :: (count: DWORD, handles: *HANDLE, milliseconds: DWORD, wake_mask: DWORD, flags: DWORD) -> DWORD #foreign user32;
+QS_ALLINPUT :: 0x04FF;
+MWMO_INPUTAVAILABLE :: 0x0004;
 
 KEYEVENTF_KEYUP :: 0x0002;
 

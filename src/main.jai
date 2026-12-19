@@ -100,7 +100,7 @@ main :: () {
       clear_records(); // hidden windows do not need DB previews/image blobs
       tfree();
       trim_process_working_set();
-      WaitMessage(); // blocks until copy or open event
+      MsgWaitForMultipleObjectsEx(0, null, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE); // blocks until copy or open event
     }
 
   }
