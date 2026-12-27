@@ -253,8 +253,7 @@ my_font      : *Simp.Dynamic_Font;
 my_big_font  : *Simp.Dynamic_Font;
 my_tiny_font : *Simp.Dynamic_Font;
 load_clipman_font :: (pixel_height: int) -> *Simp.Dynamic_Font {
-  font: *Simp.Dynamic_Font;
-  if !font  font = Simp.get_font_at_size("C:/Windows/Fonts", "verdanaz.ttf", pixel_height);
+  font := Simp.get_font_at_size("C:/Windows/Fonts", "verdanaz.ttf", pixel_height);
   if !font  font = Simp.get_font_at_size(".", "OpenSans-BoldItalic.ttf", pixel_height);
   if !font  font = Simp.get_font_at_size("C:/Windows/Fonts", "consolab.ttf", pixel_height);
   if !font  font = Simp.get_font_at_size("C:/Windows/Fonts", "segoeuiz.ttf", pixel_height);
@@ -266,7 +265,75 @@ load_clipman_font :: (pixel_height: int) -> *Simp.Dynamic_Font {
   assert(font != null, "Unable to load a font from C:/Windows/Fonts or OpenSans-BoldItalic.ttf.");
   return font;
 }
+
+// Measure and draw the same runs of text, splitting only for color emoji.
+draw_clipman_text :: (font: *Simp.Dynamic_Font, text: string, x: int, y: int, color: Math.Vector4, measure_only := false) -> int {
+  FT :: #import "freetype";
+  Unicode :: #import "Unicode";
+
+  width, run_start, i: int;
+  flush_run :: () #expand {
+    if i > run_start {
+      w := Simp.prepare_text(font, String.slice(text, run_start, i-run_start));
+      if !measure_only Simp.draw_prepared_text(font, x+width, y, color);
+      width += w;
+    }
+  }
+  while i < text.count {
+    if text[i] < 128 && (i+1 == text.count || text[i+1] < 128) {
+      i += 1;
+      continue;
+    }
+    code, size, status := Unicode.character_utf8_to_utf32(text.data + i, text.count - i);
+    // A preview can end partway through a UTF-8 character.
+    if status == .SOURCE_EXHAUSTED break;
+    image, consumed := Emoji.lookup(String.slice(text, i, text.count-i), code, size, font.character_height);
+    if image {
+      flush_run();
+      if !measure_only {
+        left := cast(float)(x + width + 1);
+        bottom := cast(float)(y + (font.character_height - image.height)/2 - font.character_height/6);
+        Simp.set_shader_for_images(image);
+        Simp.immediate_quad(left, bottom, left + image.width, bottom + image.height, .{1, 1, 1, color.w});
+      }
+      width += image.width + 2;
+      i += consumed;
+      run_start = i;
+      continue;
+    }
+    // Simp shares its atlas across fonts, so cache fallback glyphs in the primary font.
+    defer i += size;
+    if Hash_Table.table_find(*font.glyph_lookup, cast(int)code) continue;
+    // Simp doesn't shape emoji sequences. Don't draw selectors or joiners as extra cells.
+    if code == 0xfe0e || code == 0xfe0f || code == 0x200d {
+      Hash_Table.table_add(*font.glyph_lookup, cast(int)code, *invisible_glyph);
+      continue;
+    }
+    if FT.FT_Get_Char_Index(font.private1, code) continue;
+
+    for name: fallback_names {
+      fallback := Simp.get_font_at_size("C:/Windows/Fonts", name, font.character_height);
+      if !fallback || !FT.FT_Get_Char_Index(fallback.private1, code) continue;
+      Simp.prepare_text(fallback, String.slice(text, i, size));
+      Hash_Table.table_add(*font.glyph_lookup, cast(int)code, fallback.temporary_glyphs[0]);
+      break;
+    }
+  }
+  flush_run();
+  return width;
+}
+
+invisible_glyph: Simp.Glyph_Data;
+fallback_names: [..] string;
 init_font :: () {
+  Files :: #import "File_Utilities";
+  // Japanese fonts are optional Windows features. Load faces only on demand.
+  for name: string.[Emoji.FONT, "YuGothB.ttc", "YuGothM.ttc", "msgothic.ttc", "seguisym.ttf", "segoeui.ttf"] {
+    if !Files.file_exists(tprint("C:/Windows/Fonts/%", name)) continue;
+    if name == Emoji.FONT Emoji.available = true;
+    array_add(*fallback_names, name);
+  }
+
   // Simp's default 2048x1024 RGBA atlas reserves 8 MB in both RAM and GPU
   // memory. This grows additional pages as needed, so start at a saner size.
   Simp.init_fonts(1024, 512);
@@ -317,6 +384,7 @@ show_window :: (show := true) {
     ShowWindow(hwnd, SW_HIDE);
     scrub_window_buffers();
     lru_free(*TextureCache.texture_cache);
+    Emoji.clear();
   }
 }
 

@@ -495,3 +495,133 @@ is_set_to_run_on_startup :: ($app_name: string) -> bool {
     return false;
   }
 }
+
+
+// Simp's text shader uses only the atlas alpha. Draw color glyphs as inline
+// images instead, keeping the usual text path for all other characters.
+Emoji: struct {
+  #import,file "modules/my_lru_cache.jai";
+  #import "Windows_Utf8";
+  Simp :: #import "Simp";
+  FT :: #import "freetype";
+  Unicode :: #import "Unicode";
+  Win :: #import "Windows";
+
+  FONT :: "seguiemj.ttf";
+  available: bool;
+  textures: LRU(int, Simp.Texture, 128, FREE_PROC=Simp.texture_destroy);
+
+  // Reuse Uniscribe's font tables while the window is visible.
+  dc: Win.HDC;
+  selected_font, previous_font: Win.HGDIOBJ;
+  script_cache: *void;
+
+  clear :: () {
+    lru_free(*Emoji.textures);
+    if Emoji.script_cache ScriptFreeCache(*Emoji.script_cache);
+    if Emoji.dc {
+      Win.SelectObject(Emoji.dc, Emoji.previous_font);
+      Win.DeleteObject(Emoji.selected_font);
+      Win.DeleteDC(Emoji.dc);
+      Emoji.dc = null;
+    }
+  }
+
+  // Only ask Windows to shape composite emoji. Uniscribe gives us the
+  // glyph index in the same Segoe UI Emoji face that FreeType rasterizes.
+  usp10 :: #system_library "usp10";
+  Script_Item :: struct { position: s32; analysis: u32; }
+  ScriptItemize :: (text: *u16, count: s32, capacity: s32, control: *void, state: *void, items: *Script_Item, n: *s32) -> s32 #foreign usp10;
+  ScriptShape :: (dc: Win.HDC, cache: **void, text: *u16, count: s32, capacity: s32, analysis: *u32, glyphs: *u16, clusters: *u16, attrs: *u16, n: *s32) -> s32 #foreign usp10;
+  ScriptFreeCache :: (cache: **void) -> s32 #foreign usp10;
+
+  shape :: (sequence: string) -> u32 {
+    wide, ok, bytes := utf8_to_wide(sequence,, allocator=temp);
+    if !ok || bytes > 64 return 0;
+    items: [34] Script_Item;
+    n: s32;
+    if ScriptItemize(wide, bytes/2, items.count, null, null, items.data, *n) < 0 || n != 1 return 0;
+
+    if !Emoji.dc {
+      Emoji.dc = Win.CreateCompatibleDC(null);
+      if !Emoji.dc return 0;
+      Emoji.selected_font = xx CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 0, 0, utf8_to_wide("Segoe UI Emoji",, allocator=temp));
+      Emoji.previous_font = Win.SelectObject(Emoji.dc, Emoji.selected_font);
+      if !Emoji.previous_font {
+        clear();
+        return 0;
+      }
+    }
+    glyphs, clusters, attrs: [64] u16;
+    if ScriptShape(Emoji.dc, *Emoji.script_cache, wide, bytes/2, glyphs.count, *items[0].analysis, glyphs.data, clusters.data, attrs.data, *n) < 0 || n != 1 return 0;
+    return glyphs[0];
+  }
+
+  lookup :: (s: string, code: u32, size: int, height: int) -> *Simp.Texture, int {
+    if !Emoji.available return null, 0;
+    // VS15 forces text; VS16 requests emoji. Include modifiers and joined
+    // characters, but fall back to the first glyph if shaping fails.
+    simple_end, end := size, size;
+    joined, keycap: bool;
+    while end < s.count && end < 64 {
+      next, length, status := Unicode.character_utf8_to_utf32(s.data + end, s.count-end);
+      if status != .CONVERSION_OK break;
+      if end == size && next == 0xfe0e return null, 0;
+      if end == size && next == 0xfe0f simple_end += length;
+      if next == 0x20e3 keycap = true;
+      skin_tone := next >= 0x1f3fb && next <= 0x1f3ff;
+      if !joined && !skin_tone && next != 0x200d && next != 0xfe0f && next != 0x20e3 break;
+      joined = next == 0x200d;
+      end += length;
+    }
+    pictograph := (code >= 0x1f000 && code <= 0x1faff) || (code >= 0x2300 && code <= 0x2bff);
+    if !pictograph && !keycap && (code < 128 || simple_end == size) return null, 0;
+
+    font := Simp.get_font_at_size("C:/Windows/Fonts", FONT, height);
+    if !font return null, 0;
+    face := font.private1;
+    index: u32;
+    if end > simple_end && !joined index = shape(slice(s, 0, end));
+    if !index {
+      end = simple_end;
+      index = FT.FT_Get_Char_Index(face, code);
+    }
+    if !index || index >= cast(u32)face.num_glyphs return null, 0;
+    key := (height << 32) | index;
+    cached := find_pointer(Emoji.textures, key);
+    if cached return cached, end;
+
+    bitmap := rasterize(face, index, height-2); // leave room between lines
+    if !bitmap.width return null, 0;
+    Simp.immediate_flush(); // upload/eviction can change the bound GL texture
+    texture: Simp.Texture;
+    if !Simp.texture_load_from_bitmap(*texture, *bitmap) return null, 0;
+    return add(*Emoji.textures, key, texture), end;
+  }
+
+  rasterize :: (face: FT.FT_Face, index: u32, height: int) -> Simp.Bitmap {
+    bitmap: Simp.Bitmap;
+    // Simp shares the FreeType face across font sizes.
+    if FT.FT_Set_Pixel_Sizes(face, 0, xx height) return bitmap;
+    if FT.FT_Load_Glyph(face, index, FT.FT_LOAD_COLOR | FT.FT_LOAD_RENDER) return bitmap;
+    src := face.glyph.bitmap;
+    if src.pixel_mode != cast(u8)FT.FT_Pixel_Mode.BGRA || !src.width || !src.rows return bitmap;
+    bitmap.width = xx src.width;
+    bitmap.height = xx src.rows;
+    bitmap.stride = bitmap.width * 4;
+    bitmap.format = .RGBA8;
+    bitmap.data = NewArray(bitmap.stride * bitmap.height, u8,, temp);
+    // FreeType supplies premultiplied BGRA; Simp blends straight RGBA.
+    for y: 0..bitmap.height-1 {
+      for x: 0..bitmap.width-1 {
+        p := src.buffer + y*src.pitch + x*4;
+        a := cast(int)p[3];
+        if !a continue;
+        dest := bitmap.data.data + y*bitmap.stride + x*4;
+        for c: 0..2 dest[c] = xx min(255, (cast(int)p[2-c]*255 + a/2)/a);
+        dest[3] = p[3];
+      }
+    }
+    return bitmap;
+  }
+}

@@ -3,14 +3,14 @@
 
 // import functions
 using,only(
-  Mouse, compress, decompress, utc_to_time_ago, set_window_pos_to_mouse, send_paste,
+  Mouse, Emoji, compress, decompress, utc_to_time_ago, set_window_pos_to_mouse, send_paste,
   save_bitmap_to_file, set_file_time_to_utc, myregisterhotkey, add_to_startup, remove_from_startup, is_set_to_run_on_startup,
   trim_process_working_set
 ) Functions :: #import,file "functions.jai";
 
 //
 APP_NAME      :: "ClipMan";
-VERSION       :: "v1.1.0";
+VERSION       :: "v1.2.0";
 CONFIG_PATH   :: "clipman.ini";
 
 // default config
@@ -497,9 +497,9 @@ render :: () {
 
         if line.count > MAX_LINE_LEN then line.count = MAX_LINE_LEN;
 
+        text_x := 12;
+        text_y := -12/2 + window_height - i*config.record_height - my_font.character_height*(line_count+1);
         if search_input.text.count {
-          text_x := 12;
-          text_y := -12/2 + window_height - i*config.record_height - my_font.character_height*(line_count+1);
           for Strings.split(line, search_input.text, keep_separator=.AS_PREFIX, character_compare=Strings.ignore_case) {
             text := it;
             if it_index > 0 {
@@ -508,21 +508,14 @@ render :: () {
               text.data += search_input.text.count;
               text.count -= search_input.text.count;
 
-              text_width := Simp.prepare_text(my_font, maybe_censor(matchingtext));
-              Simp.draw_prepared_text(my_font, xx text_x, xx text_y, COLORS.RED);
-              text_x += text_width;
+              text_x += draw_clipman_text(my_font, maybe_censor(matchingtext), text_x, text_y, COLORS.RED);
             }
 
-            text_width := Simp.prepare_text(my_font, maybe_censor(text));
-            Simp.draw_prepared_text(my_font, xx text_x, xx text_y, color);
-            text_x += text_width;
+            text_x += draw_clipman_text(my_font, maybe_censor(text), text_x, text_y, color);
           }
         } else {
-          Simp.prepare_text(my_font, maybe_censor(line));
-          text_x := 12;
-          text_y := -12/2 + window_height - i*config.record_height - my_font.character_height*(line_count+1);
           line_color := ifx selected_index == i then COLORS.RED else color;
-          Simp.draw_prepared_text(my_font, xx text_x, xx text_y, line_color);
+          draw_clipman_text(my_font, maybe_censor(line), text_x, text_y, line_color);
         }
 
       }
@@ -555,12 +548,13 @@ render :: () {
     ms := getms();
     if ms - search_input.last_keypress_time >= 1000 then return;
 
-    text_width := Simp.prepare_text(my_big_font, maybe_censor(search_input.text));
+    text := maybe_censor(search_input.text);
+    text_width := draw_clipman_text(my_big_font, text, 0, 0, COLORS.RED, measure_only=true);
     text_x := window_width/2 - text_width/2;
     text_y := window_height - 100;
     color := COLORS.RED;
     color.w = mapnumber(xx (ms - search_input.last_keypress_time), 1000, 0, 0, 1);
-    Simp.draw_prepared_text(my_big_font, xx text_x, xx text_y, color);
+    draw_clipman_text(my_big_font, text, text_x, text_y, color);
   }
   render_search_string();
 
