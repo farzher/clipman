@@ -36,13 +36,14 @@ clipman_window_proc :: (window: HWND, message: u32, wparam: WPARAM, lparam: LPAR
 }
 
 
-// Remote preview downloads live here only until the main thread uploads them
-// into TextureCache. Limiting the queue also bounds responses held while hidden.
+// Workers own a copy of the input because scrolling releases database rows.
 request_q: struct {
   #import "Hash_Table";
   #import "Thread";
 
   MAX_PENDING :: 12;
+  max_pending_webps : s32;
+  pending_webps     : s32;
 
   request_cache : Table(int, *Request);
   thread_group  : Thread_Group;
@@ -50,26 +51,38 @@ request_q: struct {
 
   Request :: struct {
     record_id : int;
-    url       : string;
+    input     : string;
+    is_webp   : bool;
+    bitmap    : Simp.Bitmap;
     response  : string;
   }
 
-  start :: (record_id: int, url: string) {
+  start :: (record_id: int, input: string, is_webp := false) {
     ensure_init();
 
     found, req := table_find(*request_q.request_cache, record_id);
     if found || request_q.request_cache.count >= MAX_PENDING return;
 
+    if is_webp {
+      if request_q.pending_webps >= request_q.max_pending_webps return;
+      request_q.pending_webps += 1;
+    }
+
     req = New(Request);
     req.record_id = record_id;
-    req.url = copy_string(url); // url may be in temporary storage
+    req.input     = copy_string(input);
+    req.is_webp   = is_webp;
     table_add(*request_q.request_cache, record_id, req);
     add_work(*request_q.thread_group, req);
   }
 
   free :: (req: *Request) {
     table_remove(*request_q.request_cache, req.record_id);
-    free(req.url);
+    free(req.input);
+    if req.is_webp {
+      request_q.pending_webps -= 1;
+      WebPFree(req.bitmap.data.data);
+    }
     if req.response free(req.response);
     free(cast(*void)req); // cast so we call Basic.free, not this procedure
   }
@@ -81,6 +94,9 @@ request_q: struct {
   ensure_init :: () {
     if request_q.inited return; request_q.inited = true;
 
+    System :: #import "System";
+    request_q.max_pending_webps = min(System.get_number_of_processors(.ALL_LOGICAL), MAX_PENDING);
+
     request_q.thread_group.name = "request_q.thread_group";
     request_q.thread_group.logging = false;
     init(*request_q.thread_group, MAX_PENDING, request_q.thread_do_work);
@@ -89,7 +105,8 @@ request_q: struct {
 
   thread_do_work :: (group: *Thread_Group, thread: *Thread, work: *void) -> Thread_Continue_Status {
     req := cast(*Request)work;
-    req.response = request(req.url, timeout_seconds=2);
+    if req.is_webp then req.bitmap   = decode_webp(req.input);
+    else                req.response = request(req.input, timeout_seconds=2);
     return .CONTINUE;
   }
 }
@@ -108,45 +125,37 @@ TextureCache: struct {
     for req: completed {
       defer request_q.free(req);
 
-      if req.response {
+      texture: Simp.Texture;
+      if req.is_webp {
+        // Cache failures too, so corrupt images don't trigger endless retries.
+        if req.bitmap.data.count Simp.texture_load_from_bitmap(*texture, *req.bitmap);
+      } else {
         auto_release_temp();
-        texture: Simp.Texture;
-        if Simp.texture_load_from_memory(*texture, xx req.response) {
-          add(*TextureCache.texture_cache, req.record_id, texture);
-        }
+        if !req.response || !Simp.texture_load_from_memory(*texture, xx req.response) continue;
       }
+      add(*TextureCache.texture_cache, req.record_id, texture);
     }
 
     return completed.count > 0;
   }
 
   get_texture_for_record :: (record: DbRecord) -> *Simp.Texture {
+    cached := find_pointer(TextureCache.texture_cache, record.id);
+    if cached return ifx cached.width then cached else null;
 
-    // guard against non-image records
-    can_fetch_img_from_record_text := can_fetch_img_from_text(record.preview);
-    if !is_image(record) && !can_fetch_img_from_record_text then return null;
-
-    // if the texture is already in the cache return it
-    cached_texture := find_pointer(TextureCache.texture_cache, record.id);
-    if cached_texture then return cached_texture;
-
-    // text that can render as an image, go fetch the image
-    if can_fetch_img_from_record_text {
-      request_q.start(record.id, get_img_url_from_text(record.preview));
-      return null;
-    }
-
-    // upload image from db to gpu
-    if is_image(record) {
-      // Release full-size decode buffers after this upload.
+    if record.type == .WEBP {
+      request_q.start(record.id, record.preview, is_webp=true);
+    } else if record.type == .BITMAP {
       auto_release_temp();
       bitmap := windows_bitmap_to_simp_bitmap(record_to_windows_bitmap(record));
+      if !bitmap.data.count return null;
       texture: Simp.Texture;
       Simp.texture_load_from_bitmap(*texture, *bitmap);
       return add(*TextureCache.texture_cache, record.id, texture);
+    } else if can_fetch_img_from_text(record.preview) {
+      request_q.start(record.id, get_img_url_from_text(record.preview));
     }
-
-    assert(false); return null; // not all control paths return a value;
+    return null;
   }
 }
 
@@ -664,16 +673,22 @@ windows_bitmap_to_webp :: (bitmapinfobytes: string, quality: float = 90) -> stri
   return copy_string(webp,, temp);
 }
 
-webp_to_windows_bitmap :: (webp: string) -> string {
-  width: s32;
-  height: s32;
-  pixels_data := WebPDecodeRGBA(webp.data, xx webp.count, *width, *height);
-  defer WebPFree(pixels_data);
+// Top-down RGBA, ready for upload. Caller releases data with WebPFree.
+decode_webp :: (webp: string) -> Simp.Bitmap {
+  bitmap: Simp.Bitmap;
+  bitmap.data.data = WebPDecodeRGBA(webp.data, xx webp.count, *bitmap.width, *bitmap.height);
+  if !bitmap.data.data return .{};
+  bitmap.format = .RGBA8;
+  bitmap.stride = bitmap.width * 4;
+  bitmap.data.count = bitmap.stride * bitmap.height;
+  return bitmap;
+}
 
-  pixels: string;
-  pixels.data = pixels_data;
-  pixels.count = width*height*4;
-  return pixels_to_windows_bitmap(pixels, width, height);
+webp_to_windows_bitmap :: (webp: string) -> string {
+  bitmap := decode_webp(webp);
+  if !bitmap.data.count return "";
+  defer WebPFree(bitmap.data.data);
+  return pixels_to_windows_bitmap(xx bitmap.data, bitmap.width, bitmap.height);
 }
 
 pixels_to_windows_bitmap :: (pixels: string, width: s32, height: s32) -> string {

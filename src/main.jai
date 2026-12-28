@@ -98,9 +98,14 @@ main :: () {
       tfree();
     } else {
       clear_records(); // hidden windows do not need DB previews/image blobs
+      // Drain outstanding decodes before sleeping indefinitely with large RGBA buffers.
+      if request_q.pending_webps {
+        for req: request_q.take_completed() request_q.free(req);
+      }
       tfree();
       trim_process_working_set();
-      MsgWaitForMultipleObjectsEx(0, null, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE); // blocks until copy or open event
+      timeout: u32 = ifx request_q.pending_webps then 50 else INFINITE;
+      MsgWaitForMultipleObjectsEx(0, null, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
     }
 
   }
